@@ -46,6 +46,8 @@ pub use crate::password::{
 };
 pub use crate::service::{BetterAuthMigrateService, ImportedUserOutcome, LoginVerification};
 
+laravel::db::migrations!(fn migrations = "database/migrations");
+
 pub struct BetterAuthMigrateServiceProvider;
 
 impl ServiceProvider for BetterAuthMigrateServiceProvider {
@@ -55,7 +57,7 @@ impl ServiceProvider for BetterAuthMigrateServiceProvider {
 
     fn register(&self, app: &mut Registrar) {
         app.migrations()
-            .add(laravel::db::migrations!("database/migrations"));
+            .add(migrations());
 
         app.singleton(async |app| {
             let config = app.config().section::<BetterAuthMigrateConfig>().clone();
