@@ -206,17 +206,20 @@ impl BetterAuthMigrateService {
         let now = laravel::now().timestamp();
         let migrated_at: Option<laravel::time::Timestamp> = None;
 
-        let result = db::query!(
-            "INSERT INTO legacy_password_hashes
-                (user_id, legacy_id, scrypt_hash, placeholder_hash_sha256, migrated_at, created_at, updated_at)
-             VALUES ({user_id}, {legacy_id}, {validated_hash}, {placeholder_sha256}, {migrated_at}, {now}, {now})
-             ON CONFLICT DO NOTHING"
-        )
-        .insert()
-        .await
-        .map_err(BetterAuthMigrateError::database)?;
+        let inserted = db::table("legacy_password_hashes")
+            .insert_or_ignore(db::values! {
+                user_id: user_id.as_str(),
+                legacy_id: legacy_id.as_str(),
+                scrypt_hash: validated_hash.as_deref(),
+                placeholder_hash_sha256: placeholder_sha256.as_deref(),
+                migrated_at: migrated_at,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .map_err(BetterAuthMigrateError::database)?;
 
-        if result.rows_affected() > 0 {
+        if inserted > 0 {
             return Ok(true);
         }
 
@@ -284,17 +287,20 @@ impl BetterAuthMigrateService {
         let now = laravel::now().timestamp();
         let null_text: Option<String> = None;
 
-        let result = db::query!(
-            "INSERT INTO legacy_password_hashes
-                (user_id, legacy_id, scrypt_hash, placeholder_hash_sha256, migrated_at, created_at, updated_at)
-             VALUES ({user_id}, {legacy_id}, {null_text}, {null_text}, {now}, {now}, {now})
-             ON CONFLICT DO NOTHING"
-        )
-        .insert()
-        .await
-        .map_err(BetterAuthMigrateError::database)?;
+        let inserted = db::table("legacy_password_hashes")
+            .insert_or_ignore(db::values! {
+                user_id: user_id.as_str(),
+                legacy_id: legacy_id.as_str(),
+                scrypt_hash: null_text.as_deref(),
+                placeholder_hash_sha256: null_text.as_deref(),
+                migrated_at: now,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .map_err(BetterAuthMigrateError::database)?;
 
-        if result.rows_affected() > 0 {
+        if inserted > 0 {
             return Ok(true);
         }
 
@@ -373,6 +379,11 @@ impl BetterAuthMigrateService {
 
     /// Dual-hash login verification with transparent scrypt -> bcrypt upgrade.
     ///
+    /// For strict compare-and-swap protection against concurrent password resets during login,
+    /// prefer [`Self::verify_and_upgrade_cas`] with an atomic `UPDATE users SET password = $new
+    /// WHERE id = $user_id AND password = $current_bcrypt_hash` callback returning whether one row
+    /// was updated.
+    ///
     /// Security invariants:
     /// 1. Attempts verification against `current_bcrypt_hash` first (checking NFKC-normalized
     ///    bytes first, then raw bytes if `nfkc != raw` so native Laravel passwords stay 100%
@@ -384,9 +395,12 @@ impl BetterAuthMigrateService {
     ///    - `placeholder_hash_sha256` matches `sha256(current_bcrypt_hash)` (if the user reset or
     ///      changed their password, the hash no longer matches the placeholder and the old scrypt
     ///      password is strictly rejected!).
-    /// 4. Scrypt execution is bounded by the service's concurrency semaphore (`Overloaded` on
+    /// 4. Re-checks that `legacy_password_hashes` was not invalidated while scrypt/bcrypt ran, and
+    ///    verifies the conditional invalidation updated a row before reporting
+    ///    [`LoginVerification::UpgradedFromScrypt`].
+    /// 5. Scrypt execution is bounded by the service's concurrency semaphore (`Overloaded` on
     ///    timeout), and when `auto_upgrade_scrypt == false` no replacement bcrypt hash is computed.
-    /// 5. Replacement bcrypt hashes are generated from the NFKC-normalized password (checking the
+    /// 6. Replacement bcrypt hashes are generated from the NFKC-normalized password (checking the
     ///    72-byte limit on NFKC-normalized bytes) so Unicode equivalence is preserved after upgrade.
     pub async fn verify_and_upgrade<F, Fut>(
         &self,
@@ -398,6 +412,32 @@ impl BetterAuthMigrateService {
     where
         F: FnOnce(PasswordHash) -> Fut,
         Fut: Future<Output = laravel::Result<()>>,
+    {
+        self.verify_and_upgrade_cas(user_id, plain, current_bcrypt_hash, |new_hash| async move {
+            persist_bcrypt(new_hash).await?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Dual-hash login verification with atomic compare-and-swap (CAS) password persistence.
+    ///
+    /// Identical to [`Self::verify_and_upgrade`], except `persist_bcrypt_cas` returns `Ok(true)`
+    /// ONLY when it atomically replaced `current_bcrypt_hash` (e.g.
+    /// `UPDATE users SET password = $new WHERE id = $user_id AND password = $current_bcrypt_hash`
+    /// affected 1 row) and `Ok(false)` when another operation (such as a concurrent password reset)
+    /// already changed the stored hash. When `Ok(false)` is returned, this method rejects the
+    /// upgrade with [`LoginVerification::Invalid`].
+    pub async fn verify_and_upgrade_cas<F, Fut>(
+        &self,
+        user_id: &str,
+        plain: &str,
+        current_bcrypt_hash: &str,
+        persist_bcrypt_cas: F,
+    ) -> Result<LoginVerification, BetterAuthMigrateError>
+    where
+        F: FnOnce(PasswordHash) -> Fut,
+        Fut: Future<Output = laravel::Result<bool>>,
     {
         let user_id = validate_id(user_id, "user_id")?;
         if plain.len() > MAX_LEGACY_PASSWORD_BYTES {
@@ -422,9 +462,16 @@ impl BetterAuthMigrateService {
                     return Ok(LoginVerification::VerifiedBcrypt);
                 }
                 PasswordMatch::MatchedNeedsRehash(new_hash) => {
-                    persist_bcrypt(new_hash)
+                    let swapped = persist_bcrypt_cas(new_hash)
                         .await
                         .map_err(BetterAuthMigrateError::persist)?;
+                    if !swapped {
+                        tracing::info!(
+                            user_id = %user_id,
+                            "Aborted bcrypt rehash because stored password changed concurrently"
+                        );
+                        return Ok(LoginVerification::Invalid);
+                    }
                     let _ = self.invalidate_legacy_hash(&user_id).await?;
                     return Ok(LoginVerification::VerifiedBcryptRehashed);
                 }
@@ -444,13 +491,7 @@ impl BetterAuthMigrateService {
         };
 
         let current_sha256 = sha256_hash_digest(current_bcrypt_hash.trim());
-        if expected_placeholder_sha256.len() != current_sha256.len()
-            || !bool::from(
-                expected_placeholder_sha256
-                    .as_bytes()
-                    .ct_eq(current_sha256.as_bytes()),
-            )
-        {
+        if !placeholder_digest_matches(expected_placeholder_sha256, &current_sha256) {
             tracing::info!(
                 user_id = %user_id,
                 "Blocked legacy scrypt fallback because current password hash no longer matches import placeholder"
@@ -473,11 +514,23 @@ impl BetterAuthMigrateService {
         // Split verification from replacement bcrypt generation: never waste bcrypt work when
         // auto_upgrade_scrypt is disabled.
         if !self.config.auto_upgrade_scrypt {
+            if !self
+                .legacy_placeholder_still_active(&user_id, &current_sha256)
+                .await?
+            {
+                return Ok(LoginVerification::Invalid);
+            }
             return Ok(LoginVerification::VerifiedLegacyScrypt);
         }
 
         // Enforce bcrypt's 72-byte limit on the NFKC-normalized password bytes.
         if normalized.len() > MAX_PASSWORD_BYTES {
+            if !self
+                .legacy_placeholder_still_active(&user_id, &current_sha256)
+                .await?
+            {
+                return Ok(LoginVerification::Invalid);
+            }
             tracing::warn!(
                 user_id = %user_id,
                 "Matched legacy Better Auth password whose NFKC form exceeds 72-byte bcrypt limit; skipping automatic bcrypt upgrade"
@@ -488,14 +541,34 @@ impl BetterAuthMigrateService {
         let new_bcrypt = laravel::hash::make(&normalized)
             .await
             .map_err(BetterAuthMigrateError::hash)?;
-        persist_bcrypt(new_bcrypt)
+
+        // Guard against a password reset or invalidation that completed while scrypt/bcrypt ran.
+        if !self
+            .legacy_placeholder_still_active(&user_id, &current_sha256)
+            .await?
+        {
+            tracing::info!(
+                user_id = %user_id,
+                "Blocked legacy scrypt upgrade because legacy hash was invalidated during verification"
+            );
+            return Ok(LoginVerification::Invalid);
+        }
+
+        let swapped = persist_bcrypt_cas(new_bcrypt)
             .await
             .map_err(BetterAuthMigrateError::persist)?;
+        if !swapped {
+            tracing::info!(
+                user_id = %user_id,
+                "Blocked legacy scrypt upgrade because compare-and-swap on stored password failed"
+            );
+            return Ok(LoginVerification::Invalid);
+        }
 
         let now = laravel::now().timestamp();
         let cleared: Option<String> = None;
         let expected_placeholder = expected_placeholder_sha256.to_owned();
-        db::query!(
+        let updated = db::query!(
             "UPDATE legacy_password_hashes
              SET scrypt_hash = {cleared},
                  placeholder_hash_sha256 = {cleared},
@@ -509,11 +582,36 @@ impl BetterAuthMigrateService {
         .await
         .map_err(BetterAuthMigrateError::database)?;
 
+        if updated == 0 {
+            tracing::warn!(
+                user_id = %user_id,
+                "Legacy scrypt row was already invalidated before upgrade commit completed"
+            );
+            return Ok(LoginVerification::Invalid);
+        }
+
         tracing::info!(
             user_id = %user_id,
             "Upgraded legacy Better Auth scrypt password to Laravel bcrypt"
         );
         Ok(LoginVerification::UpgradedFromScrypt)
+    }
+
+    async fn legacy_placeholder_still_active(
+        &self,
+        user_id: &str,
+        current_sha256: &str,
+    ) -> Result<bool, BetterAuthMigrateError> {
+        let Some(latest) = self.find_by_user_id(user_id).await? else {
+            return Ok(false);
+        };
+        if latest.scrypt_hash.is_none() {
+            return Ok(false);
+        }
+        let Some(latest_placeholder) = latest.placeholder_hash_sha256.as_deref() else {
+            return Ok(false);
+        };
+        Ok(placeholder_digest_matches(latest_placeholder, current_sha256))
     }
 
     /// Idempotently imports Better Auth user and credential-account records.
@@ -716,4 +814,8 @@ impl BetterAuthMigrateService {
 
         Ok(report)
     }
+}
+
+fn placeholder_digest_matches(expected: &str, actual: &str) -> bool {
+    expected.len() == actual.len() && bool::from(expected.as_bytes().ct_eq(actual.as_bytes()))
 }

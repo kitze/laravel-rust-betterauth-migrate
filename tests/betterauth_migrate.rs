@@ -1004,3 +1004,76 @@ async fn rejects_conflicting_mappings_and_propagates_persist_errors(
 
     Ok(())
 }
+
+#[laravel::test(app = create_app)]
+async fn credential_index_redacts_debug_and_cas_blocks_concurrent_password_reset_overwrite(
+    app: Application,
+) -> laravel::Result<()> {
+    let service = app.resolve::<BetterAuthMigrateService>().await;
+
+    // 1. CredentialHashIndex Debug output must never leak scrypt password hashes.
+    let accounts: Vec<BetterAuthAccountRecord> = serde_json::from_value(serde_json::json!([
+        {
+            "userId": "ba_dbg_1",
+            "accountId": "ba_dbg_1",
+            "providerId": "credential",
+            "password": GOLDEN_ASCII_HASH
+        }
+    ]))?;
+    let index = index_credential_hashes(&accounts);
+    assert_eq!(index.valid.len(), 1);
+    let dbg = format!("{index:?}");
+    assert!(!dbg.contains(GOLDEN_ASCII_HASH));
+    assert!(!dbg.contains(GOLDEN_SALT));
+    assert!(dbg.contains("valid_count: 1"));
+
+    // 2. Atomic CAS callback returning `Ok(false)` (password concurrently reset) rejects upgrade.
+    let placeholder = make_placeholder_bcrypt().await?;
+    service
+        .register_legacy_hash(
+            "usr_cas_race",
+            "ba_cas_race",
+            Some(GOLDEN_ASCII_HASH),
+            Some(placeholder.as_str()),
+        )
+        .await?;
+
+    let cas_outcome = service
+        .verify_and_upgrade_cas(
+            "usr_cas_race",
+            GOLDEN_ASCII_PASSWORD,
+            placeholder.as_str(),
+            |_new_hash| async move { Ok(false) },
+        )
+        .await?;
+    assert_eq!(cas_outcome, LoginVerification::Invalid);
+    assert!(
+        service
+            .find_by_user_id("usr_cas_race")
+            .await?
+            .unwrap()
+            .scrypt_hash
+            .is_some(),
+        "aborted CAS must not mark legacy row migrated"
+    );
+
+    // 3. Even if `invalidate_legacy_hash` races inside persist, upgrade must not report success.
+    let service_for_cb = service.clone();
+    let raced_outcome = service
+        .verify_and_upgrade(
+            "usr_cas_race",
+            GOLDEN_ASCII_PASSWORD,
+            placeholder.as_str(),
+            move |_new_hash| async move {
+                service_for_cb
+                    .invalidate_legacy_hash("usr_cas_race")
+                    .await
+                    .map_err(laravel::Error::from)?;
+                Ok(())
+            },
+        )
+        .await?;
+    assert_eq!(raced_outcome, LoginVerification::Invalid);
+
+    Ok(())
+}

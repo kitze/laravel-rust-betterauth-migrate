@@ -418,8 +418,8 @@ impl fmt::Debug for NormalizedApiKey {
 /// Result of indexing Better Auth `credential` account rows.
 ///
 /// Separates valid scrypt hashes from malformed, unrecognized, or conflicting rows so broken
-/// credentials are never silently dropped.
-#[derive(Debug, Clone, Default)]
+/// credentials are never silently dropped. `Debug` redacts all stored password hashes.
+#[derive(Clone, Default)]
 pub struct CredentialHashIndex {
     /// Valid Better Auth `<salt>:<128-hex-chars>` scrypt hashes keyed by trimmed `legacy_user_id`.
     pub valid: HashMap<String, String>,
@@ -428,6 +428,16 @@ pub struct CredentialHashIndex {
     pub invalid_user_ids: Vec<String>,
     /// Bounded, sanitized warnings for malformed or conflicting credential rows.
     pub warnings: Vec<String>,
+}
+
+impl fmt::Debug for CredentialHashIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CredentialHashIndex")
+            .field("valid_count", &self.valid.len())
+            .field("invalid_user_ids", &self.invalid_user_ids)
+            .field("warnings", &self.warnings)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
