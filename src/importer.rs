@@ -7,7 +7,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::apikey::is_canonical_api_key_hash;
-use crate::config::BetterAuthMigrateConfig;
+use crate::config::{BetterAuthMigrateConfig, CompiledAllowlists};
 use crate::error::BetterAuthMigrateError;
 use crate::password::is_better_auth_scrypt_hash;
 
@@ -129,18 +129,67 @@ where
     deserializer.deserialize_any(TimestampVisitor)
 }
 
-fn format_epoch_integer(epoch: i64) -> String {
-    // 13+ digits (|epoch| >= 1e12) denotes epoch milliseconds (JS/Prisma/SQLite Drizzle dumps);
-    // smaller values denote epoch seconds.
-    let ts = if epoch.unsigned_abs() >= 1_000_000_000_000 {
-        Timestamp::from_millisecond(epoch)
-    } else {
-        Timestamp::from_second(epoch)
+/// Controls how integer Unix epoch timestamps in Better Auth exports are interpreted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TimestampUnit {
+    /// Values with `|epoch| >= 1_000_000_000_000` are treated as milliseconds; smaller values as
+    /// seconds.
+    #[default]
+    Auto,
+    /// Interpret integer epochs strictly as seconds since the Unix epoch.
+    Seconds,
+    /// Interpret integer epochs strictly as milliseconds since the Unix epoch.
+    Milliseconds,
+}
+
+/// Converts a signed Unix epoch integer into a canonical RFC 3339 UTC timestamp string using the
+/// specified [`TimestampUnit`], rejecting out-of-range integers rather than returning raw decimals.
+pub fn parse_epoch_timestamp(
+    epoch: i64,
+    unit: TimestampUnit,
+) -> Result<String, BetterAuthMigrateError> {
+    let ts = match unit {
+        TimestampUnit::Seconds => Timestamp::from_second(epoch),
+        TimestampUnit::Milliseconds => Timestamp::from_millisecond(epoch),
+        TimestampUnit::Auto => {
+            if epoch.unsigned_abs() >= 1_000_000_000_000 {
+                Timestamp::from_millisecond(epoch)
+            } else {
+                Timestamp::from_second(epoch)
+            }
+        }
     };
-    match ts {
-        Ok(parsed) => parsed.to_string(),
-        Err(_) => epoch.to_string(),
+    ts.map(|parsed| parsed.to_string()).map_err(|_| {
+        BetterAuthMigrateError::InvalidInput(format!(
+            "epoch timestamp {epoch} is out of representable range"
+        ))
+    })
+}
+
+/// Parses and canonicalizes an optional timestamp string into RFC 3339 UTC.
+///
+/// Rejects malformed dates, impossible calendar dates, arbitrary text, and unconverted integers
+/// rather than silently passing them through.
+pub fn normalize_timestamp(raw: Option<&str>) -> Result<Option<String>, BetterAuthMigrateError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return Err(BetterAuthMigrateError::InvalidInput(
+            "timestamp must not contain control characters".into(),
+        ));
     }
+    let parsed = trimmed.parse::<Timestamp>().map_err(|_| {
+        BetterAuthMigrateError::InvalidInput(format!(
+            "invalid timestamp '{}'",
+            sanitize_warning_ref(trimmed)
+        ))
+    })?;
+    Ok(Some(parsed.to_string()))
+}
+
+fn format_epoch_integer(epoch: i64) -> String {
+    parse_epoch_timestamp(epoch, TimestampUnit::Auto).unwrap_or_else(|_| epoch.to_string())
 }
 
 fn deserialize_lenient_i64_or_zero<'de, D>(deserializer: D) -> Result<i64, D::Error>
@@ -320,6 +369,122 @@ pub struct BetterAuthExportBundle {
     pub api_keys: Vec<BetterAuthApiKeyRecord>,
 }
 
+const RECOGNIZED_BUNDLE_KEYS: [&str; 4] = ["users", "accounts", "api_keys", "apiKeys"];
+
+fn convert_json_timestamp_field(
+    obj: &mut serde_json::Map<String, Value>,
+    keys: &[&str],
+    unit: TimestampUnit,
+) -> Result<(), BetterAuthMigrateError> {
+    if unit == TimestampUnit::Auto {
+        return Ok(());
+    }
+    for key in keys {
+        if let Some(val) = obj.get_mut(*key)
+            && let Some(num) = val.as_number()
+        {
+            if let Some(epoch) = num.as_i64() {
+                *val = Value::String(parse_epoch_timestamp(epoch, unit)?);
+            } else {
+                return Err(BetterAuthMigrateError::InvalidInput(format!(
+                    "timestamp field '{key}' integer value is out of range"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+impl BetterAuthExportBundle {
+    /// Parses a Better Auth JSON export string while verifying that the root is a JSON object
+    /// containing at least one recognized collection key (`users`, `accounts`, `api_keys`, or
+    /// `apiKeys`).
+    pub fn from_json_str_checked(json: &str) -> Result<Self, BetterAuthMigrateError> {
+        Self::from_json_str_with_unit(json, TimestampUnit::Auto)
+    }
+
+    /// Parses a Better Auth JSON export string with checked root structure and an explicit
+    /// [`TimestampUnit`] for integer epoch fields.
+    pub fn from_json_str_with_unit(
+        json: &str,
+        unit: TimestampUnit,
+    ) -> Result<Self, BetterAuthMigrateError> {
+        let value: Value = serde_json::from_str(json).map_err(|err| {
+            BetterAuthMigrateError::InvalidInput(format!("invalid Better Auth export JSON: {err}"))
+        })?;
+        Self::from_json_value_with_unit(value, unit)
+    }
+
+    /// Validates and deserializes a parsed JSON [`Value`] as a [`BetterAuthExportBundle`],
+    /// rejecting empty/misshapen objects that lack any recognized collection key.
+    pub fn from_json_value_checked(value: Value) -> Result<Self, BetterAuthMigrateError> {
+        Self::from_json_value_with_unit(value, TimestampUnit::Auto)
+    }
+
+    /// Validates and deserializes a parsed JSON [`Value`] with an explicit [`TimestampUnit`] for
+    /// integer epoch fields.
+    pub fn from_json_value_with_unit(
+        mut value: Value,
+        unit: TimestampUnit,
+    ) -> Result<Self, BetterAuthMigrateError> {
+        let Some(map) = value.as_object_mut() else {
+            return Err(BetterAuthMigrateError::InvalidInput(
+                "Better Auth export bundle must be a JSON object containing at least one of: users, accounts, api_keys, apiKeys".into(),
+            ));
+        };
+
+        let has_recognized = RECOGNIZED_BUNDLE_KEYS
+            .iter()
+            .any(|key| map.contains_key(*key));
+        if !has_recognized {
+            return Err(BetterAuthMigrateError::InvalidInput(
+                "Better Auth export bundle does not contain any recognized collection key (expected at least one of: users, accounts, api_keys, apiKeys)".into(),
+            ));
+        }
+
+        if unit != TimestampUnit::Auto {
+            if let Some(users) = map.get_mut("users").and_then(Value::as_array_mut) {
+                for row in users {
+                    if let Some(obj) = row.as_object_mut() {
+                        convert_json_timestamp_field(
+                            obj,
+                            &["created_at", "createdAt", "updated_at", "updatedAt"],
+                            unit,
+                        )?;
+                    }
+                }
+            }
+            if let Some(accounts) = map.get_mut("accounts").and_then(Value::as_array_mut) {
+                for row in accounts {
+                    if let Some(obj) = row.as_object_mut() {
+                        convert_json_timestamp_field(obj, &["created_at", "createdAt"], unit)?;
+                    }
+                }
+            }
+            for api_key_collection in ["api_keys", "apiKeys"] {
+                if let Some(keys) = map
+                    .get_mut(api_key_collection)
+                    .and_then(Value::as_array_mut)
+                {
+                    for row in keys {
+                        if let Some(obj) = row.as_object_mut() {
+                            convert_json_timestamp_field(
+                                obj,
+                                &["expires_at", "expiresAt"],
+                                unit,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+
+        serde_json::from_value(value).map_err(|err| {
+            BetterAuthMigrateError::InvalidInput(format!("invalid Better Auth export bundle: {err}"))
+        })
+    }
+}
+
 /// Validated, normalized user record ready to insert into an application's `users` table.
 ///
 /// Preserves `legacy_id` so external billing references (such as Polar `external_customer_id`)
@@ -423,11 +588,26 @@ impl fmt::Debug for NormalizedApiKey {
 pub struct CredentialHashIndex {
     /// Valid Better Auth `<salt>:<128-hex-chars>` scrypt hashes keyed by trimmed `legacy_user_id`.
     pub valid: HashMap<String, String>,
-    /// Legacy user IDs whose credential rows contained malformed, unrecognized, or conflicting
-    /// hashes.
+    /// Unique legacy user IDs whose credential rows contained malformed, unrecognized, or
+    /// conflicting hashes.
     pub invalid_user_ids: Vec<String>,
+    /// Total number of structurally invalid, malformed, unrecognized, or conflicting credential
+    /// rows encountered (including rows with invalid `user_id` and multiple bad rows for one user).
+    pub invalid_rows: usize,
     /// Bounded, sanitized warnings for malformed or conflicting credential rows.
     pub warnings: Vec<String>,
+    /// Number of warnings omitted after reaching the retention bound (`MAX_REPORT_WARNINGS`).
+    pub warnings_suppressed: usize,
+}
+
+impl CredentialHashIndex {
+    fn push_warning(&mut self, warning: String) {
+        if self.warnings.len() < MAX_REPORT_WARNINGS {
+            self.warnings.push(warning);
+        } else {
+            self.warnings_suppressed += 1;
+        }
+    }
 }
 
 impl fmt::Debug for CredentialHashIndex {
@@ -435,7 +615,9 @@ impl fmt::Debug for CredentialHashIndex {
         f.debug_struct("CredentialHashIndex")
             .field("valid_count", &self.valid.len())
             .field("invalid_user_ids", &self.invalid_user_ids)
+            .field("invalid_rows", &self.invalid_rows)
             .field("warnings", &self.warnings)
+            .field("warnings_suppressed", &self.warnings_suppressed)
             .finish()
     }
 }
@@ -488,23 +670,35 @@ impl ImportOptions {
 #[non_exhaustive]
 pub struct BetterAuthImportReport {
     pub users_imported: usize,
+    pub users_validated: usize,
     pub users_skipped_existing: usize,
     pub users_invalid: usize,
     pub legacy_hashes_stored: usize,
+    pub legacy_hashes_eligible: usize,
     pub legacy_hashes_skipped: usize,
     pub invalid_credential_hashes: usize,
+    pub invalid_credential_users: usize,
     pub social_accounts_imported: usize,
     pub social_accounts_skipped: usize,
     pub api_keys_imported: usize,
     pub api_keys_skipped: usize,
     pub warnings: Vec<String>,
+    pub warnings_suppressed: usize,
 }
 
 impl BetterAuthImportReport {
     pub(crate) fn push_warning(&mut self, warning: String) {
         if self.warnings.len() < MAX_REPORT_WARNINGS {
             self.warnings.push(warning);
+        } else {
+            self.warnings_suppressed += 1;
         }
+    }
+
+    /// Returns `true` if one or more diagnostic warnings were suppressed due to the warning cap.
+    #[must_use]
+    pub fn warnings_truncated(&self) -> bool {
+        self.warnings_suppressed > 0
     }
 }
 
@@ -620,12 +814,11 @@ pub fn index_credential_hashes(accounts: &[BetterAuthAccountRecord]) -> Credenti
             || user_id.len() > MAX_ID_BYTES
             || user_id.bytes().any(|b| b.is_ascii_control())
         {
-            if index.warnings.len() < MAX_REPORT_WARNINGS {
-                index.warnings.push(format!(
-                    "Skipped credential row with invalid user_id '{}'",
-                    sanitize_warning_ref(user_id)
-                ));
-            }
+            index.invalid_rows += 1;
+            index.push_warning(format!(
+                "Skipped credential row with invalid user_id '{}'",
+                sanitize_warning_ref(user_id)
+            ));
             continue;
         }
 
@@ -634,16 +827,15 @@ pub fn index_credential_hashes(accounts: &[BetterAuthAccountRecord]) -> Credenti
         };
 
         if !is_better_auth_scrypt_hash(hash) {
+            index.invalid_rows += 1;
             index.valid.remove(user_id);
             if invalid_set.insert(user_id.to_owned()) {
                 index.invalid_user_ids.push(user_id.to_owned());
             }
-            if index.warnings.len() < MAX_REPORT_WARNINGS {
-                index.warnings.push(format!(
-                    "Unrecognized or malformed credential password hash for legacy user '{}'",
-                    sanitize_warning_ref(user_id)
-                ));
-            }
+            index.push_warning(format!(
+                "Unrecognized or malformed credential password hash for legacy user '{}'",
+                sanitize_warning_ref(user_id)
+            ));
             continue;
         }
 
@@ -654,16 +846,15 @@ pub fn index_credential_hashes(accounts: &[BetterAuthAccountRecord]) -> Credenti
         match index.valid.get(user_id) {
             Some(existing) if existing != hash => {
                 // Ambiguous multiple distinct credential hashes for the same user.
+                index.invalid_rows += 1;
                 index.valid.remove(user_id);
                 if invalid_set.insert(user_id.to_owned()) {
                     index.invalid_user_ids.push(user_id.to_owned());
                 }
-                if index.warnings.len() < MAX_REPORT_WARNINGS {
-                    index.warnings.push(format!(
-                        "Conflicting duplicate credential password hashes for legacy user '{}'",
-                        sanitize_warning_ref(user_id)
-                    ));
-                }
+                index.push_warning(format!(
+                    "Conflicting duplicate credential password hashes for legacy user '{}'",
+                    sanitize_warning_ref(user_id)
+                ));
             }
             Some(_) => {}
             None => {
@@ -681,6 +872,16 @@ pub fn normalize_user(
     record: &BetterAuthUserRecord,
     credential_hash: Option<&str>,
 ) -> Result<NormalizedUser, BetterAuthMigrateError> {
+    let allowlists = config.compiled_allowlists();
+    normalize_user_with_allowlists(&allowlists, record, credential_hash)
+}
+
+/// Normalizes and validates a [`BetterAuthUserRecord`] using precompiled role/plan allowlists.
+pub fn normalize_user_with_allowlists(
+    allowlists: &CompiledAllowlists,
+    record: &BetterAuthUserRecord,
+    credential_hash: Option<&str>,
+) -> Result<NormalizedUser, BetterAuthMigrateError> {
     let legacy_id = validate_id(&record.id, "user.id")?;
     let email = normalize_email(&record.email)
         .ok_or_else(|| BetterAuthMigrateError::InvalidInput("invalid user email".into()))?;
@@ -695,17 +896,20 @@ pub fn normalize_user(
         None => None,
     };
 
+    let created_at = normalize_timestamp(record.created_at.as_deref())?;
+    let updated_at = normalize_timestamp(record.updated_at.as_deref())?;
+
     Ok(NormalizedUser {
         legacy_id,
         email,
         email_verified: record.email_verified,
         name: sanitize_optional_text(record.name.as_deref(), MAX_NAME_BYTES),
         avatar_url: sanitize_avatar_url(record.image.as_deref()),
-        role: config.normalize_role(record.role.as_deref()),
-        plan: config.normalize_plan(record.plan.as_deref()),
+        role: allowlists.normalize_role(record.role.as_deref()),
+        plan: allowlists.normalize_plan(record.plan.as_deref()),
         banned: record.banned,
-        created_at: sanitize_optional_text(record.created_at.as_deref(), 64),
-        updated_at: sanitize_optional_text(record.updated_at.as_deref(), 64),
+        created_at,
+        updated_at,
         scrypt_hash,
     })
 }
@@ -792,6 +996,19 @@ pub fn normalize_api_keys(
             .rate_limit_enabled
             .unwrap_or(rate_limit_max.is_some() || rate_limit_window_secs.is_some());
 
+        let expires_at = match normalize_timestamp(record.expires_at.as_deref()) {
+            Ok(ts) => ts,
+            Err(_) => {
+                if warnings.len() < MAX_REPORT_WARNINGS {
+                    warnings.push(format!(
+                        "Skipped API key row with invalid expires_at for legacy user '{}'",
+                        sanitize_warning_ref(user_id)
+                    ));
+                }
+                continue;
+            }
+        };
+
         normalized.push(NormalizedApiKey {
             id: sanitize_optional_text(record.id.as_deref(), MAX_ID_BYTES),
             legacy_user_id: user_id.to_owned(),
@@ -807,7 +1024,7 @@ pub fn normalize_api_keys(
             rate_limit_window_secs,
             request_count: record.request_count.max(0),
             remaining: record.remaining.map(|r| r.max(0)),
-            expires_at: sanitize_optional_text(record.expires_at.as_deref(), 64),
+            expires_at,
             permissions: record.permissions.clone(),
         });
     }

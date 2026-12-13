@@ -1,7 +1,9 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use laravel::db;
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
 use laravel::prelude::*;
@@ -9,12 +11,13 @@ use laravel_rust_betterauth_migrate::{
     BetterAuthAccountRecord, BetterAuthApiKeyRecord, BetterAuthExportBundle,
     BetterAuthMigrateConfig, BetterAuthMigrateError, BetterAuthMigrateService,
     BetterAuthMigrateServiceProvider, BetterAuthUserRecord, ImportOptions, ImportedUserOutcome,
-    LegacyUserMapping, LoginVerification, PasswordMatch, hash_better_auth_api_key,
+    LegacyUserMapping, LoginVerification, PasswordMatch, TimestampUnit, hash_better_auth_api_key,
     hash_better_auth_mobile_token, hash_better_auth_scrypt, index_credential_hashes,
     make_placeholder_bcrypt, normalize_api_keys, normalize_password_nfkc,
-    normalize_social_accounts, normalize_user, parse_mobile_bearer, sanitize_avatar_url,
-    sanitize_optional_text, verify_better_auth_api_key, verify_better_auth_mobile_token,
-    verify_better_auth_scrypt, verify_better_auth_scrypt_with_semaphore, verify_password,
+    normalize_social_accounts, normalize_timestamp, normalize_user, parse_epoch_timestamp,
+    parse_mobile_bearer, sanitize_avatar_url, sanitize_optional_text, verify_better_auth_api_key,
+    verify_better_auth_mobile_token, verify_better_auth_scrypt,
+    verify_better_auth_scrypt_with_semaphore, verify_password,
 };
 use tokio::sync::Semaphore;
 
@@ -1076,4 +1079,503 @@ async fn credential_index_redacts_debug_and_cas_blocks_concurrent_password_reset
     assert_eq!(raced_outcome, LoginVerification::Invalid);
 
     Ok(())
+}
+
+#[laravel::test(app = create_app)]
+async fn atomic_import_rolls_back_user_insert_when_mapping_registration_fails(
+    app: Application,
+) -> laravel::Result<()> {
+    let service = app.resolve::<BetterAuthMigrateService>().await;
+
+    // Create a real destination `app_users` table in the same SQLite database.
+    db::query!(
+        "CREATE TABLE app_users (
+            id TEXT PRIMARY KEY,
+            email TEXT NOT NULL UNIQUE
+        )"
+    )
+    .statement()
+    .await?;
+
+    // Seed an existing mapping on user_id = "usr_conflict" -> legacy_id = "ba_other"
+    // so that registering ("usr_conflict", "ba_atomic") will fail with MappingConflict!
+    service
+        .register_legacy_hash("usr_conflict", "ba_other", None, None)
+        .await?;
+
+    let bundle = BetterAuthExportBundle::from_json_value_checked(serde_json::json!({
+        "users": [
+            { "id": "ba_atomic", "email": "atomic@example.com", "emailVerified": true }
+        ],
+        "accounts": [
+            {
+                "userId": "ba_atomic",
+                "accountId": "ba_atomic",
+                "providerId": "credential",
+                "password": GOLDEN_ASCII_HASH
+            }
+        ]
+    }))?;
+    let placeholder = make_placeholder_bcrypt().await?;
+
+    // Attempt 1: callback inserts a real row into `app_users`, then mapping registration fails
+    // with MappingConflict. The per-user transaction MUST roll back the `app_users` insert!
+    let ph1 = placeholder.as_str().to_owned();
+    let err = service
+        .import_users(
+            &bundle.users,
+            &bundle.accounts,
+            &ImportOptions::default(),
+            move |user| {
+                let ph = ph1.clone();
+                async move {
+                    let uid = "usr_conflict";
+                    let email = user.email.as_str();
+                    db::query!("INSERT INTO app_users (id, email) VALUES ({uid}, {email})")
+                        .insert()
+                        .await?;
+                    Ok(ImportedUserOutcome::created(uid, ph))
+                }
+            },
+        )
+        .await
+        .expect_err("conflicting mapping must fail and roll back user insert");
+    assert!(matches!(err, BetterAuthMigrateError::MappingConflict(_)));
+
+    // Neither the `app_users` row nor a `ba_atomic` mapping may exist after rollback!
+    let count: i64 = db::query!("SELECT COUNT(*) FROM app_users WHERE email = 'atomic@example.com'")
+        .scalar()
+        .await?
+        .unwrap_or(0);
+    assert_eq!(count, 0, "user insert must be rolled back atomically");
+    assert!(service.find_by_legacy_id("ba_atomic").await?.is_none());
+
+    // Attempt 2: retry with a non-conflicting user ID succeeds cleanly with 1 user + 1 mapping.
+    let ph2 = placeholder.as_str().to_owned();
+    let report = service
+        .import_users(
+            &bundle.users,
+            &bundle.accounts,
+            &ImportOptions::default(),
+            move |user| {
+                let ph = ph2.clone();
+                async move {
+                    let uid = "usr_atomic_ok";
+                    let email = user.email.as_str();
+                    db::query!("INSERT INTO app_users (id, email) VALUES ({uid}, {email})")
+                        .insert()
+                        .await?;
+                    Ok(ImportedUserOutcome::created(uid, ph))
+                }
+            },
+        )
+        .await?;
+    assert_eq!(report.users_imported, 1);
+    assert_eq!(report.legacy_hashes_stored, 1);
+
+    let final_count: i64 =
+        db::query!("SELECT COUNT(*) FROM app_users WHERE email = 'atomic@example.com'")
+            .scalar()
+            .await?
+            .unwrap_or(0);
+    assert_eq!(final_count, 1);
+    assert_eq!(
+        service.find_by_legacy_id("ba_atomic").await?.unwrap().user_id,
+        "usr_atomic_ok"
+    );
+
+    Ok(())
+}
+
+#[laravel::test(app = create_app)]
+async fn strict_mode_validates_all_users_and_invalid_account_user_ids_before_first_write(
+    app: Application,
+) -> laravel::Result<()> {
+    let service = app.resolve::<BetterAuthMigrateService>().await;
+
+    // 1. User #1 valid, user #2 invalid email: strict mode fails with ZERO callback invocations.
+    let bundle = BetterAuthExportBundle::from_json_value_checked(serde_json::json!({
+        "users": [
+            { "id": "ba_good", "email": "good@example.com", "emailVerified": true },
+            { "id": "ba_bad", "email": "not-an-email", "emailVerified": true }
+        ],
+        "accounts": []
+    }))?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let err = service
+        .import_users(
+            &bundle.users,
+            &bundle.accounts,
+            &ImportOptions::default().skip_invalid(false),
+            move |_user| {
+                let calls_inner = Arc::clone(&calls_cb);
+                async move {
+                    calls_inner.fetch_add(1, Ordering::SeqCst);
+                    Ok(ImportedUserOutcome::created_without_password("usr_should_not_run"))
+                }
+            },
+        )
+        .await
+        .expect_err("strict mode must fail on second user before persisting first");
+    assert!(matches!(err, BetterAuthMigrateError::InvalidInput(_)));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // 2. Credential account with empty user_id fails strict mode before any callback runs,
+    //    and is counted in lenient mode.
+    let bad_acct_bundle = BetterAuthExportBundle::from_json_value_checked(serde_json::json!({
+        "users": [
+            { "id": "ba_ok", "email": "ok@example.com", "emailVerified": true }
+        ],
+        "accounts": [
+            {
+                "userId": "   ",
+                "accountId": "acc_empty",
+                "providerId": "credential",
+                "password": GOLDEN_ASCII_HASH
+            }
+        ]
+    }))?;
+    let strict_acct_err = service
+        .import_users(
+            &bad_acct_bundle.users,
+            &bad_acct_bundle.accounts,
+            &ImportOptions::default().skip_invalid(false),
+            |_u| async move { panic!("must fail before callback on empty account user_id") },
+        )
+        .await
+        .expect_err("strict mode must reject empty credential user_id");
+    assert!(matches!(
+        strict_acct_err,
+        BetterAuthMigrateError::InvalidScryptHash(_)
+    ));
+
+    let lenient_acct = service
+        .import_users(
+            &bad_acct_bundle.users,
+            &bad_acct_bundle.accounts,
+            &ImportOptions::default().skip_invalid(true),
+            |_u| async move { Ok(ImportedUserOutcome::created_without_password("usr_ok")) },
+        )
+        .await?;
+    assert_eq!(lenient_acct.invalid_credential_hashes, 1);
+    assert_eq!(lenient_acct.invalid_credential_users, 0);
+
+    // 3. Three malformed credential rows for one user distinguish 3 rows from 1 affected user.
+    let multi_bad: Vec<BetterAuthAccountRecord> = serde_json::from_value(serde_json::json!([
+        { "userId": "ba_dup", "accountId": "a1", "providerId": "credential", "password": "bad1" },
+        { "userId": "ba_dup", "accountId": "a2", "providerId": "credential", "password": "bad2" },
+        { "userId": "ba_dup", "accountId": "a3", "providerId": "credential", "password": "bad3" }
+    ]))?;
+    let idx = index_credential_hashes(&multi_bad);
+    assert_eq!(idx.invalid_rows, 3);
+    assert_eq!(idx.invalid_user_ids, vec!["ba_dup"]);
+
+    Ok(())
+}
+
+#[test]
+fn timestamp_unit_conversion_normalization_and_checked_bundle_parsing() {
+    // Explicit TimestampUnit conversions including historical milliseconds (< 1e12),
+    // contemporary seconds & milliseconds, negative epochs, and out-of-range integers.
+    assert_eq!(
+        parse_epoch_timestamp(86_400_000, TimestampUnit::Milliseconds).unwrap(),
+        "1970-01-02T00:00:00Z"
+    );
+    assert_eq!(
+        parse_epoch_timestamp(946_684_800_000, TimestampUnit::Milliseconds).unwrap(),
+        "2000-01-01T00:00:00Z"
+    );
+    assert_eq!(
+        parse_epoch_timestamp(1_735_689_600, TimestampUnit::Seconds).unwrap(),
+        "2025-01-01T00:00:00Z"
+    );
+    assert_eq!(
+        parse_epoch_timestamp(1_735_689_600_000, TimestampUnit::Milliseconds).unwrap(),
+        "2025-01-01T00:00:00Z"
+    );
+    assert_eq!(
+        parse_epoch_timestamp(-86_400, TimestampUnit::Seconds).unwrap(),
+        "1969-12-31T00:00:00Z"
+    );
+    assert!(parse_epoch_timestamp(i64::MAX, TimestampUnit::Seconds).is_err());
+
+    // Bundle parsing with explicit Milliseconds unit converts 86_400_000 properly.
+    let ms_bundle = BetterAuthExportBundle::from_json_value_with_unit(
+        serde_json::json!({
+            "users": [
+                {
+                    "id": "ba_hist",
+                    "email": "hist@example.com",
+                    "createdAt": 86_400_000_i64,
+                    "updatedAt": 946_684_800_000_i64
+                }
+            ]
+        }),
+        TimestampUnit::Milliseconds,
+    )
+    .unwrap();
+    let cfg = BetterAuthMigrateConfig::default();
+    let hist_norm = normalize_user(&cfg, &ms_bundle.users[0], None).unwrap();
+    assert_eq!(hist_norm.created_at.as_deref(), Some("1970-01-02T00:00:00Z"));
+    assert_eq!(hist_norm.updated_at.as_deref(), Some("2000-01-01T00:00:00Z"));
+
+    // Timestamp string normalization: valid UTC, offset, fractional seconds vs invalid dates.
+    assert_eq!(
+        normalize_timestamp(Some("2025-01-01T00:00:00Z")).unwrap().as_deref(),
+        Some("2025-01-01T00:00:00Z")
+    );
+    assert_eq!(
+        normalize_timestamp(Some("2025-01-01T02:00:00+02:00"))
+            .unwrap()
+            .as_deref(),
+        Some("2025-01-01T00:00:00Z")
+    );
+    assert_eq!(
+        normalize_timestamp(Some("2025-01-01T00:00:00.123456Z"))
+            .unwrap()
+            .as_deref(),
+        Some("2025-01-01T00:00:00.123456Z")
+    );
+    for bad_ts in [
+        "2026-02-30T00:00:00Z",
+        "not-a-timestamp",
+        "999999999999999999999999",
+    ] {
+        assert!(
+            normalize_timestamp(Some(bad_ts)).is_err(),
+            "expected invalid timestamp {bad_ts:?} to fail normalization"
+        );
+    }
+
+    // Overflowing integer in JSON export is rejected during normalization, not persisted as raw text.
+    let overflow_bundle: BetterAuthExportBundle = serde_json::from_value(serde_json::json!({
+        "users": [
+            { "id": "ba_ovf", "email": "ovf@example.com", "createdAt": 18_446_744_073_709_551_615_u64 }
+        ]
+    }))
+    .unwrap();
+    assert!(normalize_user(&cfg, &overflow_bundle.users[0], None).is_err());
+
+    // Checked bundle parsing accepts explicitly empty recognized collections + extra tables,
+    // and rejects misshapen / unrecognized root structures.
+    let empty_ok = BetterAuthExportBundle::from_json_str_checked(r#"{"users":[]}"#).unwrap();
+    assert!(empty_ok.users.is_empty());
+    let extra_ok =
+        BetterAuthExportBundle::from_json_str_checked(r#"{"users":[],"sessions":[]}"#).unwrap();
+    assert!(extra_ok.users.is_empty());
+
+    for bad_shape in [
+        r#"{}"#,
+        r#"{"user":[{"id":"1","email":"a@b.com"}]}"#,
+        r#"{"data":{"users":[]}}"#,
+        r#"{"sessions":[]}"#,
+        r#"[]"#,
+    ] {
+        assert!(
+            BetterAuthExportBundle::from_json_str_checked(bad_shape).is_err(),
+            "expected misshapen export {bad_shape} to fail checked parsing"
+        );
+    }
+}
+
+#[laravel::test(app = create_app)]
+async fn destination_aware_dry_run_partial_failure_checkpoints_and_warning_truncation(
+    app: Application,
+) -> laravel::Result<()> {
+    let service = app.resolve::<BetterAuthMigrateService>().await;
+    let placeholder = make_placeholder_bcrypt().await?;
+
+    // 1. Destination-aware dry-run (`plan_import_users`) + `import_users(..., dry_run(true))`.
+    let bundle = BetterAuthExportBundle::from_json_value_checked(serde_json::json!({
+        "users": [
+            { "id": "ba_d1", "email": "d1@example.com", "emailVerified": true },
+            { "id": "ba_d2", "email": "d2@example.com", "emailVerified": true }
+        ],
+        "accounts": [
+            {
+                "userId": "ba_d1",
+                "accountId": "ba_d1",
+                "providerId": "credential",
+                "password": GOLDEN_ASCII_HASH
+            }
+        ]
+    }))?;
+
+    let existing_users: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+
+    let lookup_before = Arc::clone(&existing_users);
+    let plan_before = service
+        .plan_import_users(
+            &bundle.users,
+            &bundle.accounts,
+            &ImportOptions::default(),
+            move |u| {
+                let map = Arc::clone(&lookup_before);
+                let email = u.email.clone();
+                async move { Ok(map.lock().unwrap().get(&email).cloned()) }
+            },
+        )
+        .await?;
+    assert_eq!(plan_before.users_imported, 0);
+    assert_eq!(plan_before.legacy_hashes_stored, 0);
+    assert_eq!(plan_before.users_validated, 2);
+    assert_eq!(plan_before.legacy_hashes_eligible, 1);
+
+    // Perform real import.
+    let store = Arc::clone(&existing_users);
+    let ph = placeholder.as_str().to_owned();
+    let real = service
+        .import_users(
+            &bundle.users,
+            &bundle.accounts,
+            &ImportOptions::default(),
+            move |u| {
+                let map = Arc::clone(&store);
+                let ph_inner = ph.clone();
+                async move {
+                    let mut m = map.lock().unwrap();
+                    if let Some(id) = m.get(&u.email) {
+                        return Ok(ImportedUserOutcome::already_exists(id.clone()));
+                    }
+                    let id = format!("usr_{}", u.legacy_id);
+                    m.insert(u.email.clone(), id.clone());
+                    if u.scrypt_hash.is_some() {
+                        Ok(ImportedUserOutcome::created(id, ph_inner))
+                    } else {
+                        Ok(ImportedUserOutcome::created_without_password(id))
+                    }
+                }
+            },
+        )
+        .await?;
+    assert_eq!(real.users_imported, plan_before.users_validated);
+    assert_eq!(real.legacy_hashes_stored, plan_before.legacy_hashes_eligible);
+
+    // Re-running dry-run after migration reports 0 new users and matches subsequent real import!
+    let lookup_after = Arc::clone(&existing_users);
+    let plan_after = service
+        .plan_import_users(
+            &bundle.users,
+            &bundle.accounts,
+            &ImportOptions::default(),
+            move |u| {
+                let map = Arc::clone(&lookup_after);
+                let email = u.email.clone();
+                async move { Ok(map.lock().unwrap().get(&email).cloned()) }
+            },
+        )
+        .await?;
+    assert_eq!(plan_after.users_imported, 0);
+    assert_eq!(plan_after.users_validated, 0);
+    assert_eq!(plan_after.users_skipped_existing, 2);
+    assert_eq!(plan_after.legacy_hashes_eligible, 0);
+    assert_eq!(plan_after.legacy_hashes_skipped, 1);
+
+    let dry_after = service
+        .import_users(
+            &bundle.users,
+            &bundle.accounts,
+            &ImportOptions::default().dry_run(true),
+            |_u| async move { panic!("dry_run must not invoke upsert") },
+        )
+        .await?;
+    assert_eq!(dry_after.users_imported, 0);
+    assert_eq!(dry_after.users_validated, 0);
+    assert_eq!(dry_after.users_skipped_existing, 2);
+    assert_eq!(dry_after.legacy_hashes_stored, 0);
+
+    // 2. Partial-progress checkpoint on mid-batch failure (succeeds for 3, fails on 4th).
+    let four_users = BetterAuthExportBundle::from_json_value_checked(serde_json::json!({
+        "users": [
+            { "id": "ba_p0", "email": "p0@example.com" },
+            { "id": "ba_p1", "email": "p1@example.com" },
+            { "id": "ba_p2", "email": "p2@example.com" },
+            { "id": "ba_p3", "email": "p3@example.com" }
+        ]
+    }))?;
+    let failure = service
+        .import_users_checked(
+            &four_users.users,
+            &[],
+            &ImportOptions::default(),
+            |u| async move {
+                if u.legacy_id == "ba_p3" {
+                    return Err(laravel::Error::msg("disk full on 4th user"));
+                }
+                Ok(ImportedUserOutcome::created_without_password(format!(
+                    "usr_{}",
+                    u.legacy_id
+                )))
+            },
+        )
+        .await
+        .expect_err("4th user must fail");
+    assert_eq!(failure.failed_index, 3);
+    assert_eq!(failure.failed_legacy_id.as_deref(), Some("ba_p3"));
+    assert_eq!(failure.report.users_imported, 3);
+    assert!(matches!(failure.error, BetterAuthMigrateError::Persist(_)));
+
+    // 3. Warning truncation accounting across 750 invalid records.
+    let mut bad_users_json = Vec::with_capacity(750);
+    for i in 0..750 {
+        bad_users_json.push(serde_json::json!({
+            "id": format!("ba_inv_{i}"),
+            "email": "invalid-email"
+        }));
+    }
+    let bad_750 = BetterAuthExportBundle::from_json_value_checked(serde_json::json!({
+        "users": bad_users_json
+    }))?;
+    let trunc_report = service
+        .import_users(
+            &bad_750.users,
+            &[],
+            &ImportOptions::default().skip_invalid(true),
+            |_u| async move { panic!("all records invalid") },
+        )
+        .await?;
+    assert_eq!(trunc_report.users_invalid, 750);
+    assert_eq!(trunc_report.warnings.len(), 500);
+    assert_eq!(trunc_report.warnings_suppressed, 250);
+    assert!(trunc_report.warnings_truncated());
+
+    Ok(())
+}
+
+#[test]
+fn compiled_allowlists_match_config_normalization_identically() {
+    let mut cfg = BetterAuthMigrateConfig::default();
+    cfg.allowed_roles = " User , ADMIN , user , moderator ".into();
+    cfg.default_role = " USER ".into();
+    cfg.allowed_plans = " Free , PRO , pro , Enterprise ".into();
+    cfg.default_plan = " FREE ".into();
+
+    let compiled = cfg.compiled_allowlists();
+    for raw_role in [
+        None,
+        Some(""),
+        Some("   "),
+        Some("ADMIN"),
+        Some("  Moderator "),
+        Some("superroot"),
+    ] {
+        assert_eq!(
+            compiled.normalize_role(raw_role),
+            cfg.normalize_role(raw_role)
+        );
+    }
+    for raw_plan in [
+        None,
+        Some(""),
+        Some("   "),
+        Some("PRO"),
+        Some(" enterprise "),
+        Some("unlimited"),
+    ] {
+        assert_eq!(
+            compiled.normalize_plan(raw_plan),
+            cfg.normalize_plan(raw_plan)
+        );
+    }
 }

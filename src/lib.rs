@@ -23,13 +23,14 @@ pub use crate::apikey::{
     BETTER_AUTH_API_KEY_HASH_LEN, hash_better_auth_api_key, is_canonical_api_key_hash,
     verify_better_auth_api_key,
 };
-pub use crate::config::BetterAuthMigrateConfig;
+pub use crate::config::{BetterAuthMigrateConfig, CompiledAllowlists};
 pub use crate::error::BetterAuthMigrateError;
 pub use crate::importer::{
     BetterAuthAccountRecord, BetterAuthApiKeyRecord, BetterAuthExportBundle,
     BetterAuthImportReport, BetterAuthUserRecord, CredentialHashIndex, ImportOptions,
-    NormalizedApiKey, NormalizedSocialAccount, NormalizedUser, index_credential_hashes,
-    normalize_api_keys, normalize_email, normalize_social_accounts, normalize_user,
+    NormalizedApiKey, NormalizedSocialAccount, NormalizedUser, TimestampUnit,
+    index_credential_hashes, normalize_api_keys, normalize_email, normalize_social_accounts,
+    normalize_timestamp, normalize_user, normalize_user_with_allowlists, parse_epoch_timestamp,
     sanitize_avatar_url, sanitize_optional_text,
 };
 pub use crate::mobile::{
@@ -44,7 +45,9 @@ pub use crate::password::{
     normalize_password_nfkc, sha256_hash_digest, verify_better_auth_scrypt,
     verify_better_auth_scrypt_with_semaphore, verify_password,
 };
-pub use crate::service::{BetterAuthMigrateService, ImportedUserOutcome, LoginVerification};
+pub use crate::service::{
+    BetterAuthMigrateService, ImportFailure, ImportedUserOutcome, LoginVerification,
+};
 
 laravel::db::migrations!(fn migrations = "database/migrations");
 

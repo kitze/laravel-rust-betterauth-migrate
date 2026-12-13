@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,11 +9,12 @@ use laravel::hash::{MAX_PASSWORD_BYTES, PasswordHash};
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 
-use crate::config::BetterAuthMigrateConfig;
+use crate::config::{BetterAuthMigrateConfig, CompiledAllowlists};
 use crate::error::BetterAuthMigrateError;
 use crate::importer::{
     BetterAuthAccountRecord, BetterAuthImportReport, BetterAuthUserRecord, ImportOptions,
-    NormalizedUser, index_credential_hashes, normalize_user, sanitize_warning_ref, validate_id,
+    NormalizedUser, index_credential_hashes, normalize_user_with_allowlists, sanitize_warning_ref,
+    validate_id,
 };
 use crate::models::{LegacyPasswordHash, LegacyUserMapping};
 use crate::password::{
@@ -97,9 +99,42 @@ impl ImportedUserOutcome {
     }
 }
 
+/// Structured failure returned by [`BetterAuthMigrateService::import_users_checked`] when a
+/// batch aborts mid-way, preserving the partial [`BetterAuthImportReport`] and the failing input
+/// index so callers can checkpoint or reconcile progress.
+#[derive(Debug)]
+pub struct ImportFailure {
+    /// Zero-based index of the input user record that triggered the failure (or `0` when
+    /// credential-index pre-validation failed before user processing).
+    pub failed_index: usize,
+    /// Legacy user ID of the failing record, when available.
+    pub failed_legacy_id: Option<String>,
+    /// Accumulated report counters for records that succeeded before the failure.
+    pub report: BetterAuthImportReport,
+    /// Underlying validation, persistence, mapping, or database error.
+    pub error: BetterAuthMigrateError,
+}
+
+impl fmt::Display for ImportFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "import failed at index {}: {}",
+            self.failed_index, self.error
+        )
+    }
+}
+
+impl std::error::Error for ImportFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BetterAuthMigrateService {
     config: BetterAuthMigrateConfig,
+    allowlists: CompiledAllowlists,
     scrypt_semaphore: Arc<Semaphore>,
     scrypt_acquire_timeout: Duration,
 }
@@ -107,8 +142,10 @@ pub struct BetterAuthMigrateService {
 impl BetterAuthMigrateService {
     pub fn new(config: BetterAuthMigrateConfig) -> Self {
         let permits = config.effective_max_concurrent_scrypt();
+        let allowlists = config.compiled_allowlists();
         Self {
             config,
+            allowlists,
             scrypt_semaphore: Arc::new(Semaphore::new(permits)),
             scrypt_acquire_timeout: DEFAULT_SCRYPT_ACQUIRE_TIMEOUT,
         }
@@ -616,15 +653,14 @@ impl BetterAuthMigrateService {
 
     /// Idempotently imports Better Auth user and credential-account records.
     ///
-    /// Security invariants:
-    /// - Surfaces unrecognized/malformed/conflicting credential hashes in
-    ///   `report.invalid_credential_hashes` + warnings, and aborts when `options.skip_invalid == false`.
-    /// - On `ImportedUserOutcome::AlreadyExists` for a pre-existing user with NO existing mapping
-    ///   row, NEVER attaches an imported `scrypt_hash` unless
-    ///   `options.link_existing_unmapped_verified_passwords == true` AND `email_verified == true`.
-    ///   Unverified collisions against pre-existing unmapped users are skipped completely.
-    /// - Increments `report.legacy_hashes_stored` ONLY when a non-null `scrypt_hash` was actually
-    ///   stored or backfilled.
+    /// Each user upsert and its corresponding `legacy_password_hashes` mapping execute inside a
+    /// per-record database transaction so a failure in either step rolls back cleanly without
+    /// leaving orphaned users behind. In strict mode (`options.skip_invalid == false`), all user
+    /// records are validated before the first persistence callback runs.
+    ///
+    /// For structured partial-progress reporting on mid-batch failures, see
+    /// [`Self::import_users_checked`]. For a destination-aware read-only dry-run plan, see
+    /// [`Self::plan_import_users`].
     pub async fn import_users<F, Fut>(
         &self,
         users: &[BetterAuthUserRecord],
@@ -636,16 +672,278 @@ impl BetterAuthMigrateService {
         F: Fn(NormalizedUser) -> Fut,
         Fut: Future<Output = laravel::Result<ImportedUserOutcome>>,
     {
+        self.import_users_checked(users, accounts, options, upsert_user)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// Transaction-aware, progress-preserving variant of [`Self::import_users`].
+    ///
+    /// On mid-batch persistence or mapping failures, rolls back the failing record's database
+    /// transaction and returns [`ImportFailure`] containing the exact `failed_index`,
+    /// `failed_legacy_id`, and the partial [`BetterAuthImportReport`] for all previously committed
+    /// records.
+    pub async fn import_users_checked<F, Fut>(
+        &self,
+        users: &[BetterAuthUserRecord],
+        accounts: &[BetterAuthAccountRecord],
+        options: &ImportOptions,
+        upsert_user: F,
+    ) -> Result<BetterAuthImportReport, Box<ImportFailure>>
+    where
+        F: Fn(NormalizedUser) -> Fut,
+        Fut: Future<Output = laravel::Result<ImportedUserOutcome>>,
+    {
         let mut report = BetterAuthImportReport::default();
         let cred_index = index_credential_hashes(accounts);
-        report.invalid_credential_hashes = cred_index.invalid_user_ids.len();
+        report.invalid_credential_hashes = cred_index.invalid_rows;
+        report.invalid_credential_users = cred_index.invalid_user_ids.len();
         for warning in cred_index.warnings {
             report.push_warning(warning);
         }
+        report.warnings_suppressed += cred_index.warnings_suppressed;
 
-        if !options.skip_invalid && !cred_index.invalid_user_ids.is_empty() {
+        if !options.skip_invalid
+            && (cred_index.invalid_rows > 0 || !cred_index.invalid_user_ids.is_empty())
+        {
+            let msg = if cred_index.invalid_user_ids.is_empty() {
+                format!(
+                    "{} credential row(s) contain invalid user_id references",
+                    cred_index.invalid_rows
+                )
+            } else {
+                format!(
+                    "{} credential row(s) affecting {} user(s) contain unrecognized, malformed, or conflicting scrypt hashes",
+                    cred_index.invalid_rows,
+                    cred_index.invalid_user_ids.len()
+                )
+            };
+            return Err(Box::new(ImportFailure {
+                failed_index: 0,
+                failed_legacy_id: None,
+                report,
+                error: BetterAuthMigrateError::InvalidScryptHash(msg),
+            }));
+        }
+
+        // Strict-mode pre-validation pass: validate every user before any persistence callback or
+        // DB write executes so a malformed later record never leaves earlier records committed.
+        if !options.skip_invalid {
+            for (idx, record) in users.iter().enumerate() {
+                let trimmed_id = record.id.trim();
+                let credential_hash = cred_index.valid.get(trimmed_id).map(String::as_str);
+                if let Err(err) =
+                    normalize_user_with_allowlists(&self.allowlists, record, credential_hash)
+                {
+                    return Err(Box::new(ImportFailure {
+                        failed_index: idx,
+                        failed_legacy_id: Some(record.id.clone()),
+                        report,
+                        error: err,
+                    }));
+                }
+            }
+        }
+
+        let invalid_cred_users: HashSet<&str> = cred_index
+            .invalid_user_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+
+        let mut seen_emails = HashSet::new();
+        let mut seen_legacy_ids = HashSet::new();
+
+        for (idx, record) in users.iter().enumerate() {
+            let trimmed_id = record.id.trim();
+            let credential_hash = cred_index.valid.get(trimmed_id).map(String::as_str);
+
+            let normalized =
+                match normalize_user_with_allowlists(&self.allowlists, record, credential_hash) {
+                    Ok(user) => user,
+                    Err(err) => {
+                        if !options.skip_invalid {
+                            return Err(Box::new(ImportFailure {
+                                failed_index: idx,
+                                failed_legacy_id: Some(record.id.clone()),
+                                report,
+                                error: err,
+                            }));
+                        }
+                        report.users_invalid += 1;
+                        report.push_warning(format!(
+                            "Skipped invalid user record '{}': {err}",
+                            sanitize_warning_ref(&record.id)
+                        ));
+                        continue;
+                    }
+                };
+
+            // Check both dedup sets BEFORE mutating either set so a skipped row never reserves
+            // an unrelated legacy_id or email.
+            if seen_legacy_ids.contains(&normalized.legacy_id)
+                || seen_emails.contains(&normalized.email)
+            {
+                report.users_skipped_existing += 1;
+                report.push_warning(format!(
+                    "Skipped duplicate user '{}' in import batch",
+                    sanitize_warning_ref(&normalized.legacy_id)
+                ));
+                continue;
+            }
+            seen_legacy_ids.insert(normalized.legacy_id.clone());
+            seen_emails.insert(normalized.email.clone());
+
+            let legacy_id = normalized.legacy_id.clone();
+            let email_verified = normalized.email_verified;
+            let scrypt_hash = if invalid_cred_users.contains(legacy_id.as_str()) {
+                None
+            } else {
+                normalized.scrypt_hash.clone()
+            };
+
+            if options.dry_run {
+                let existing = match self.find_by_legacy_id(&legacy_id).await {
+                    Ok(row) => row,
+                    Err(err) => {
+                        return Err(Box::new(ImportFailure {
+                            failed_index: idx,
+                            failed_legacy_id: Some(legacy_id),
+                            report,
+                            error: err,
+                        }));
+                    }
+                };
+                if let Some(mapping) = existing {
+                    report.users_skipped_existing += 1;
+                    if scrypt_hash.is_some() {
+                        let full = match self.find_by_user_id(&mapping.user_id).await {
+                            Ok(row) => row,
+                            Err(err) => {
+                                return Err(Box::new(ImportFailure {
+                                    failed_index: idx,
+                                    failed_legacy_id: Some(legacy_id),
+                                    report,
+                                    error: err,
+                                }));
+                            }
+                        };
+                        let backfillable = full
+                            .is_some_and(|r| r.scrypt_hash.is_none() && r.migrated_at.is_none());
+                        if backfillable {
+                            report.legacy_hashes_eligible += 1;
+                            report.legacy_hashes_stored += 1;
+                        } else {
+                            report.legacy_hashes_skipped += 1;
+                        }
+                    }
+                } else {
+                    report.users_validated += 1;
+                    report.users_imported += 1;
+                    if scrypt_hash.is_some() {
+                        report.legacy_hashes_eligible += 1;
+                        report.legacy_hashes_stored += 1;
+                    }
+                }
+                continue;
+            }
+
+            let mut step_err: Option<BetterAuthMigrateError> = None;
+            let mut step_warning: Option<String> = None;
+            let legacy_id_ref = legacy_id.as_str();
+            let scrypt_ref = scrypt_hash.as_deref();
+
+            let tx_res = db::transaction(async |_tx| {
+                let outcome = match upsert_user(normalized).await {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        step_err = Some(BetterAuthMigrateError::persist(err));
+                        return Err(laravel::Error::msg("rollback user import"));
+                    }
+                };
+
+                match self
+                    .apply_imported_outcome(
+                        outcome,
+                        legacy_id_ref,
+                        email_verified,
+                        scrypt_ref,
+                        options,
+                    )
+                    .await
+                {
+                    Ok((delta, warning)) => {
+                        step_warning = warning;
+                        Ok(delta)
+                    }
+                    Err(err) => {
+                        step_err = Some(err);
+                        Err(laravel::Error::msg("rollback user import"))
+                    }
+                }
+            })
+            .await;
+
+            match tx_res {
+                Ok(delta) => {
+                    report.users_imported += delta.users_imported;
+                    report.users_validated += delta.users_imported;
+                    report.users_skipped_existing += delta.users_skipped_existing;
+                    report.legacy_hashes_stored += delta.legacy_hashes_stored;
+                    report.legacy_hashes_eligible += delta.legacy_hashes_stored;
+                    report.legacy_hashes_skipped += delta.legacy_hashes_skipped;
+                    if let Some(warning) = step_warning {
+                        report.push_warning(warning);
+                    }
+                }
+                Err(tx_err) => {
+                    let error = step_err.unwrap_or_else(|| BetterAuthMigrateError::database(tx_err));
+                    return Err(Box::new(ImportFailure {
+                        failed_index: idx,
+                        failed_legacy_id: Some(legacy_id),
+                        report,
+                        error,
+                    }));
+                }
+            }
+        }
+
+        Ok(report)
+    }
+
+    /// Destination-aware, strictly read-only dry-run planner for user imports.
+    ///
+    /// Consults both `lookup_existing` (returning `Ok(Some(user_id))` when the destination user
+    /// already exists, or `Ok(None)` when it would be created) and `legacy_password_hashes`.
+    /// Reserves `users_imported` and `legacy_hashes_stored` strictly for confirmed writes (both
+    /// remain `0`), reporting projected creates and eligible legacy hashes in `users_validated`
+    /// and `legacy_hashes_eligible`.
+    pub async fn plan_import_users<F, Fut>(
+        &self,
+        users: &[BetterAuthUserRecord],
+        accounts: &[BetterAuthAccountRecord],
+        options: &ImportOptions,
+        lookup_existing: F,
+    ) -> Result<BetterAuthImportReport, BetterAuthMigrateError>
+    where
+        F: Fn(&NormalizedUser) -> Fut,
+        Fut: Future<Output = laravel::Result<Option<String>>>,
+    {
+        let mut report = BetterAuthImportReport::default();
+        let cred_index = index_credential_hashes(accounts);
+        report.invalid_credential_hashes = cred_index.invalid_rows;
+        report.invalid_credential_users = cred_index.invalid_user_ids.len();
+        for warning in cred_index.warnings {
+            report.push_warning(warning);
+        }
+        report.warnings_suppressed += cred_index.warnings_suppressed;
+
+        if !options.skip_invalid
+            && (cred_index.invalid_rows > 0 || !cred_index.invalid_user_ids.is_empty())
+        {
             return Err(BetterAuthMigrateError::InvalidScryptHash(format!(
-                "{} credential row(s) contain unrecognized, malformed, or conflicting scrypt hashes",
+                "{} credential row(s) affecting {} user(s) contain invalid or conflicting credentials",
+                cred_index.invalid_rows,
                 cred_index.invalid_user_ids.len()
             )));
         }
@@ -663,23 +961,22 @@ impl BetterAuthMigrateService {
             let trimmed_id = record.id.trim();
             let credential_hash = cred_index.valid.get(trimmed_id).map(String::as_str);
 
-            let normalized = match normalize_user(&self.config, record, credential_hash) {
-                Ok(user) => user,
-                Err(err) => {
-                    if !options.skip_invalid {
-                        return Err(err);
+            let normalized =
+                match normalize_user_with_allowlists(&self.allowlists, record, credential_hash) {
+                    Ok(user) => user,
+                    Err(err) => {
+                        if !options.skip_invalid {
+                            return Err(err);
+                        }
+                        report.users_invalid += 1;
+                        report.push_warning(format!(
+                            "Skipped invalid user record '{}': {err}",
+                            sanitize_warning_ref(&record.id)
+                        ));
+                        continue;
                     }
-                    report.users_invalid += 1;
-                    report.push_warning(format!(
-                        "Skipped invalid user record '{}': {err}",
-                        sanitize_warning_ref(&record.id)
-                    ));
-                    continue;
-                }
-            };
+                };
 
-            // Check both dedup sets BEFORE mutating either set so a skipped row never reserves
-            // an unrelated legacy_id or email.
             if seen_legacy_ids.contains(&normalized.legacy_id)
                 || seen_emails.contains(&normalized.email)
             {
@@ -693,118 +990,40 @@ impl BetterAuthMigrateService {
             seen_legacy_ids.insert(normalized.legacy_id.clone());
             seen_emails.insert(normalized.email.clone());
 
-            if options.dry_run {
-                report.users_imported += 1;
-                if normalized.scrypt_hash.is_some()
-                    && !invalid_cred_users.contains(normalized.legacy_id.as_str())
-                {
-                    report.legacy_hashes_stored += 1;
-                }
-                continue;
-            }
+            let has_valid_scrypt = normalized.scrypt_hash.is_some()
+                && !invalid_cred_users.contains(normalized.legacy_id.as_str());
 
-            let legacy_id = normalized.legacy_id.clone();
-            let email_verified = normalized.email_verified;
-            let scrypt_hash = if invalid_cred_users.contains(legacy_id.as_str()) {
-                None
-            } else {
-                normalized.scrypt_hash.clone()
-            };
-
-            let outcome = upsert_user(normalized)
+            let existing_user_id = lookup_existing(&normalized)
                 .await
                 .map_err(BetterAuthMigrateError::persist)?;
 
-            match outcome {
-                ImportedUserOutcome::Created {
-                    user_id,
-                    placeholder_bcrypt_hash,
-                } => {
-                    report.users_imported += 1;
-                    let stored = self
-                        .register_legacy_hash(
-                            &user_id,
-                            &legacy_id,
-                            scrypt_hash.as_deref(),
-                            placeholder_bcrypt_hash.as_deref(),
-                        )
-                        .await?;
-                    if stored && scrypt_hash.is_some() {
-                        report.legacy_hashes_stored += 1;
-                    } else if scrypt_hash.is_some() {
-                        report.legacy_hashes_skipped += 1;
+            match existing_user_id {
+                None => {
+                    report.users_validated += 1;
+                    if has_valid_scrypt {
+                        report.legacy_hashes_eligible += 1;
                     }
                 }
-                ImportedUserOutcome::AlreadyExists {
-                    user_id,
-                    placeholder_bcrypt_hash,
-                } => {
+                Some(user_id) => {
                     report.users_skipped_existing += 1;
-                    let existing_mapping = self.find_by_user_id(&user_id).await?;
-
-                    match existing_mapping {
-                        Some(_) => {
-                            // Re-run for an already-mapped imported user: verify exact mapping and
-                            // allow safe unmigrated backfill (H2).
-                            let stored = self
-                                .register_legacy_hash(
-                                    &user_id,
-                                    &legacy_id,
-                                    scrypt_hash.as_deref(),
-                                    placeholder_bcrypt_hash.as_deref(),
-                                )
-                                .await?;
-                            if stored && scrypt_hash.is_some() {
-                                report.legacy_hashes_stored += 1;
-                            } else if scrypt_hash.is_some() {
-                                report.legacy_hashes_skipped += 1;
+                    if has_valid_scrypt {
+                        let existing_mapping = self.find_by_user_id(&user_id).await?;
+                        match existing_mapping {
+                            Some(row) => {
+                                if row.scrypt_hash.is_none() && row.migrated_at.is_none() {
+                                    report.legacy_hashes_eligible += 1;
+                                } else {
+                                    report.legacy_hashes_skipped += 1;
+                                }
                             }
-                        }
-                        None => {
-                            // H1: Pre-existing unrelated Laravel user (no prior migration mapping)!
-                            // NEVER attach an imported scrypt hash by default.
-                            let allow_password_attach = options
-                                .link_existing_unmapped_verified_passwords
-                                && email_verified;
-
-                            if allow_password_attach {
-                                let stored = self
-                                    .register_legacy_hash(
-                                        &user_id,
-                                        &legacy_id,
-                                        scrypt_hash.as_deref(),
-                                        placeholder_bcrypt_hash.as_deref(),
-                                    )
-                                    .await?;
-                                if stored && scrypt_hash.is_some() {
-                                    report.legacy_hashes_stored += 1;
-                                } else if scrypt_hash.is_some() {
+                            None => {
+                                if options.link_existing_unmapped_verified_passwords
+                                    && normalized.email_verified
+                                {
+                                    report.legacy_hashes_eligible += 1;
+                                } else {
                                     report.legacy_hashes_skipped += 1;
                                 }
-                            } else if email_verified {
-                                // Safe legacy_id mapping only — strictly scrypt_hash = None and
-                                // migrated_at = now so future re-imports can never backfill a
-                                // legacy password onto this pre-existing Laravel account!
-                                let _ = self
-                                    .register_migrated_mapping_only(&user_id, &legacy_id)
-                                    .await?;
-                                if scrypt_hash.is_some() {
-                                    report.legacy_hashes_skipped += 1;
-                                    report.push_warning(format!(
-                                        "Skipped attaching legacy password hash to pre-existing user for legacy user '{}'",
-                                        sanitize_warning_ref(&legacy_id)
-                                    ));
-                                }
-                            } else {
-                                // Unverified legacy record colliding with an unmapped pre-existing
-                                // Laravel user: refuse both password AND legacy_id attachment.
-                                if scrypt_hash.is_some() {
-                                    report.legacy_hashes_skipped += 1;
-                                }
-                                report.push_warning(format!(
-                                    "Skipped linking unverified legacy user '{}' to pre-existing account",
-                                    sanitize_warning_ref(&legacy_id)
-                                ));
                             }
                         }
                     }
@@ -814,6 +1033,115 @@ impl BetterAuthMigrateService {
 
         Ok(report)
     }
+
+    async fn apply_imported_outcome(
+        &self,
+        outcome: ImportedUserOutcome,
+        legacy_id: &str,
+        email_verified: bool,
+        scrypt_hash: Option<&str>,
+        options: &ImportOptions,
+    ) -> Result<(ImportStepDelta, Option<String>), BetterAuthMigrateError> {
+        let mut delta = ImportStepDelta::default();
+        let mut warning = None;
+
+        match outcome {
+            ImportedUserOutcome::Created {
+                user_id,
+                placeholder_bcrypt_hash,
+            } => {
+                delta.users_imported = 1;
+                let stored = self
+                    .register_legacy_hash(
+                        &user_id,
+                        legacy_id,
+                        scrypt_hash,
+                        placeholder_bcrypt_hash.as_deref(),
+                    )
+                    .await?;
+                if stored && scrypt_hash.is_some() {
+                    delta.legacy_hashes_stored = 1;
+                } else if scrypt_hash.is_some() {
+                    delta.legacy_hashes_skipped = 1;
+                }
+            }
+            ImportedUserOutcome::AlreadyExists {
+                user_id,
+                placeholder_bcrypt_hash,
+            } => {
+                delta.users_skipped_existing = 1;
+                let existing_mapping = self.find_by_user_id(&user_id).await?;
+
+                match existing_mapping {
+                    Some(_) => {
+                        let stored = self
+                            .register_legacy_hash(
+                                &user_id,
+                                legacy_id,
+                                scrypt_hash,
+                                placeholder_bcrypt_hash.as_deref(),
+                            )
+                            .await?;
+                        if stored && scrypt_hash.is_some() {
+                            delta.legacy_hashes_stored = 1;
+                        } else if scrypt_hash.is_some() {
+                            delta.legacy_hashes_skipped = 1;
+                        }
+                    }
+                    None => {
+                        let allow_password_attach = options
+                            .link_existing_unmapped_verified_passwords
+                            && email_verified;
+
+                        if allow_password_attach {
+                            let stored = self
+                                .register_legacy_hash(
+                                    &user_id,
+                                    legacy_id,
+                                    scrypt_hash,
+                                    placeholder_bcrypt_hash.as_deref(),
+                                )
+                                .await?;
+                            if stored && scrypt_hash.is_some() {
+                                delta.legacy_hashes_stored = 1;
+                            } else if scrypt_hash.is_some() {
+                                delta.legacy_hashes_skipped = 1;
+                            }
+                        } else if email_verified {
+                            let _ = self
+                                .register_migrated_mapping_only(&user_id, legacy_id)
+                                .await?;
+                            if scrypt_hash.is_some() {
+                                delta.legacy_hashes_skipped = 1;
+                                warning = Some(format!(
+                                    "Skipped attaching legacy password hash to pre-existing user for legacy user '{}'",
+                                    sanitize_warning_ref(legacy_id)
+                                ));
+                            }
+                        } else {
+                            if scrypt_hash.is_some() {
+                                delta.legacy_hashes_skipped = 1;
+                            }
+                            warning = Some(format!(
+                                "Skipped linking unverified legacy user '{}' to pre-existing account",
+                                sanitize_warning_ref(legacy_id)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok((delta, warning))
+    }
+}
+
+#[derive(Default)]
+struct ImportStepDelta {
+    users_imported: usize,
+    users_skipped_existing: usize,
+    legacy_hashes_stored: usize,
+    legacy_hashes_skipped: usize,
 }
 
 fn placeholder_digest_matches(expected: &str, actual: &str) -> bool {

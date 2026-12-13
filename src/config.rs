@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use laravel::config::Section;
 
 use crate::error::BetterAuthMigrateError;
@@ -100,61 +102,100 @@ impl BetterAuthMigrateConfig {
         Self::parse_csv(&self.allowed_plans)
     }
 
+    /// Pre-parses role and plan allowlists once for repeated high-throughput user normalization.
+    #[must_use]
+    pub fn compiled_allowlists(&self) -> CompiledAllowlists {
+        CompiledAllowlists::from_config(self)
+    }
+
     /// Normalizes an imported role against the strict allowlist, falling back to `default_role`
     /// (constrained to the allowlist).
     pub fn normalize_role(&self, raw: Option<&str>) -> String {
-        let allowed = self.allowed_role_list();
-        let default_candidate = self.default_role.trim().to_ascii_lowercase();
-        let fallback = if !default_candidate.is_empty()
-            && (allowed.is_empty() || allowed.iter().any(|r| r == &default_candidate))
-        {
-            default_candidate
-        } else {
-            allowed
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "user".to_owned())
-        };
-
-        let Some(candidate) = raw
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-        else {
-            return fallback;
-        };
-        if allowed.iter().any(|r| r == &candidate) {
-            candidate
-        } else {
-            fallback
-        }
+        self.compiled_allowlists().normalize_role(raw)
     }
 
     /// Normalizes an imported plan against the strict allowlist, falling back to `default_plan`
     /// (constrained to the allowlist).
     pub fn normalize_plan(&self, raw: Option<&str>) -> String {
-        let allowed = self.allowed_plan_list();
-        let default_candidate = self.default_plan.trim().to_ascii_lowercase();
-        let fallback = if !default_candidate.is_empty()
-            && (allowed.is_empty() || allowed.iter().any(|p| p == &default_candidate))
+        self.compiled_allowlists().normalize_plan(raw)
+    }
+}
+
+/// Precomputed, immutable role and plan allowlists built once from [`BetterAuthMigrateConfig`].
+#[derive(Debug, Clone)]
+pub struct CompiledAllowlists {
+    allowed_roles: HashSet<String>,
+    default_role: String,
+    allowed_plans: HashSet<String>,
+    default_plan: String,
+}
+
+impl CompiledAllowlists {
+    #[must_use]
+    pub fn from_config(config: &BetterAuthMigrateConfig) -> Self {
+        let role_list = config.allowed_role_list();
+        let default_role_candidate = config.default_role.trim().to_ascii_lowercase();
+        let default_role = if !default_role_candidate.is_empty()
+            && (role_list.is_empty() || role_list.iter().any(|r| r == &default_role_candidate))
         {
-            default_candidate
+            default_role_candidate
         } else {
-            allowed
+            role_list
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "user".to_owned())
+        };
+        let allowed_roles: HashSet<String> = role_list.into_iter().collect();
+
+        let plan_list = config.allowed_plan_list();
+        let default_plan_candidate = config.default_plan.trim().to_ascii_lowercase();
+        let default_plan = if !default_plan_candidate.is_empty()
+            && (plan_list.is_empty() || plan_list.iter().any(|p| p == &default_plan_candidate))
+        {
+            default_plan_candidate
+        } else {
+            plan_list
                 .first()
                 .cloned()
                 .unwrap_or_else(|| "free".to_owned())
         };
+        let allowed_plans: HashSet<String> = plan_list.into_iter().collect();
 
+        Self {
+            allowed_roles,
+            default_role,
+            allowed_plans,
+            default_plan,
+        }
+    }
+
+    #[must_use]
+    pub fn normalize_role(&self, raw: Option<&str>) -> String {
         let Some(candidate) = raw
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
         else {
-            return fallback;
+            return self.default_role.clone();
         };
-        if allowed.iter().any(|p| p == &candidate) {
+        if self.allowed_roles.contains(&candidate) {
             candidate
         } else {
-            fallback
+            self.default_role.clone()
+        }
+    }
+
+    #[must_use]
+    pub fn normalize_plan(&self, raw: Option<&str>) -> String {
+        let Some(candidate) = raw
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        else {
+            return self.default_plan.clone();
+        };
+        if self.allowed_plans.contains(&candidate) {
+            candidate
+        } else {
+            self.default_plan.clone()
         }
     }
 }
